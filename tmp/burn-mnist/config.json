@@ -1,0 +1,20 @@
+{
+  "model": {
+    "channels1": 32,
+    "channels2": 64,
+    "num_classes": 10,
+    "dropout": 0.3
+  },
+  "optimizer": {
+    "weight_decay": null,
+    "grad_clipping": null,
+    "beta_1": 0.9,
+    "beta_2": 0.999,
+    "epsilon": 0.00001
+  },
+  "num_epochs": 15,
+  "batch_size": 64,
+  "num_workers": 4,
+  "seed": 42,
+  "lr": 0.0001
+}
