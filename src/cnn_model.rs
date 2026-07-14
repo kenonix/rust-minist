@@ -2,16 +2,20 @@ use burn::{
     nn::{
         conv::{Conv2d, Conv2dConfig},
         pool::{AdaptiveAvgPool2d, AdaptiveAvgPool2dConfig},
+        loss::CrossEntropyLossConfig,
         Dropout, DropoutConfig, Linear, LinearConfig, Relu,
     },
     prelude::*,
 };
+use burn::train::{ClassificationOutput, TrainOutput, TrainStep, ValidStep};
+use burn::tensor::backend::AutodiffBackend;
+use crate::data::MnistBatch;
 
 /// ## CNN 분류기 모델 구조체
 /// 
 /// MNIST 손글씨 이미지(28x28)를 분류하기 위한 2층 합성곱 신경망(Convolutional Neural Network)입니다.
 #[derive(Module, Debug)]
-pub struct Model<B: Backend> {
+pub struct CnnModel<B: Backend> {
     conv1: Conv2d<B>,           // 첫 번째 합성곱 레이어
     conv2: Conv2d<B>,           // 두 번째 합성곱 레이어
     pool: AdaptiveAvgPool2d,     // 어댑티브 평균 풀링 레이어
@@ -23,7 +27,7 @@ pub struct Model<B: Backend> {
 
 /// ## 모델 구성을 정의하는 설정 구조체
 #[derive(Config, Debug)]
-pub struct ModelConfig {
+pub struct CnnModelConfig {
     #[config(default = 32)]
     pub channels1: usize,      // 첫 번째 Conv 레이어의 출력 채널 수
     #[config(default = 64)]
@@ -34,12 +38,12 @@ pub struct ModelConfig {
     pub dropout: f64,          // 드롭아웃 확률
 }
 
-impl ModelConfig {
+impl CnnModelConfig {
     /// ## 모델 초기화 함수
     /// 
     /// 설정을 기반으로 가중치를 생성하고 지정된 연산 장치(device)에 할당합니다.
-    pub fn init<B: Backend>(&self, device: &B::Device) -> Model<B> {
-        Model {
+    pub fn init<B: Backend>(&self, device: &B::Device) -> CnnModel<B> {
+        CnnModel {
             // conv1: 입력 채널 1(흑백) -> 출력 채널 channels1, 커널 크기 3x3, 패딩은 입력 크기를 유지하도록 Same 설정
             conv1: Conv2dConfig::new([1, self.channels1], [3, 3])
                 .with_padding(burn::nn::PaddingConfig2d::Same)
@@ -61,72 +65,55 @@ impl ModelConfig {
     }
 }
 
-impl<B: Backend> Model<B> {
+impl<B: Backend> CnnModel<B> {
     /// ## 순방향 연산 (Forward Pass)
     /// 
     /// 입력 이미지 텐서를 받아 각 레이어를 거쳐 예측값(Logits)을 산출합니다.
-    /// 
-    /// ### 입력/출력 텐서 크기 변화 (Shape Flow)
-    /// 1. `images`: $[B, 1, 28, 28]$ (BatchSize, Channel, Height, Width)
-    /// 2. `conv1`: $[B, 8, 28, 28]$
-    /// 3. `conv2`: $[B, 16, 28, 28]$
-    /// 4. `pool`: $[B, 16, 8, 8]$
-    /// 5. `flatten`: $[B, 1024]$ ($1024 = 16 \times 8 \times 8$)
-    /// 6. `linear1`: $[B, 128]$
-    /// 7. `linear2`: $[B, 10]$
-    /// 
-    /// ### 각 레이어 기능별 수학적 수식 설명
-    /// 
-    /// 1. **2D 합성곱 연산 (`Conv2d`)**:
-    ///    입력 이미지의 국소 영역에 공유 가중치 필터를 곱하여 특징 맵을 추출합니다.
-    ///    $$Y(c_{out}, i, j) = b(c_{out}) + \sum_{c_{in}} \sum_{p=0}^{K_h-1} \sum_{q=0}^{K_w-1} X(c_{in}, i + p - p_h, j + q - p_w) \cdot W(c_{out}, c_{in}, p, q)$$
-    ///    - $W$: 합성곱 필터 가중치, $b$: 편향
-    ///    - $p_h, p_w$: 패딩 크기 (Same 패딩은 출력 해상도를 입력과 동일하게 만듭니다.)
-    /// 
-    /// 2. **정형 선형 유닛 활성화 (`ReLU`)**:
-    ///    네트워크에 비선형 표현 능력을 부여하기 위해 양수 신호만 그대로 통과시키고 음수는 차단합니다.
-    ///    $$f(x) = \max(0, x)$$
-    /// 
-    /// 3. **어댑티브 평균 풀링 (`AdaptiveAvgPool2d`)**:
-    ///    특징 맵의 공간적 차원을 다운샘플링하여 계산량을 줄이고 병진 불변성(Translation Invariance)을 부여합니다.
-    ///    출력 윈도우 크기에 맞게 격자 셀을 설정하고 해당 영역 내 값들의 평균을 구합니다.
-    ///    $$Y(c, i, j) = \frac{1}{|S_{i, j}|} \sum_{(x, y) \in S_{i, j}} X(c, x, y)$$
-    ///    - $S_{i,j}$는 $(i, j)$번째 출력 픽셀에 대응되는 입력 픽셀들의 인덱스 영역입니다.
-    /// 
-    /// 4. **드롭아웃 (`Dropout`)**:
-    ///    학습 시 매 스텝마다 뉴런을 활성화 확률 $1-p$로 무작위 무효화(0으로 설정)하여 가중치 간의 공조 현상(Co-adaptation)을 깨뜨립니다.
-    ///    $$y = \frac{1}{1-p} (x \odot m), \quad m_i \sim \text{Bernoulli}(1-p)$$
-    ///    - $\odot$는 요소별 곱셈(Element-wise multiplication)입니다.
-    /// 
-    /// 5. **전결합 선형 레이어 (`Linear`)**:
-    ///    특징 벡터들을 가중치 행렬과 편향 벡터를 통해 최종 예측 결과 차원으로 사영(Projection)합니다.
-    ///    $$y = W x + b$$
     pub fn forward(&self, images: Tensor<B, 4>) -> Tensor<B, 2> {
-        // [BatchSize, 1, 28, 28] -> [BatchSize, channels1, 28, 28]
         let x = self.conv1.forward(images);
         let x = self.activation.forward(x);
         
-        // -> [BatchSize, channels2, 28, 28]
         let x = self.conv2.forward(x);
         let x = self.activation.forward(x);
         
-        // -> [BatchSize, channels2, 8, 8]
         let x = self.pool.forward(x);
-        
-        // 평탄화(Flatten): 4차원 텐서 [B, C, H, W]의 1번 차원(C)부터 3번 차원(W)까지 1차원으로 병합하여 [B, C*H*W] 형태로 만듭니다.
-        // [BatchSize, channels2, 8, 8] -> [BatchSize, channels2 * 8 * 8] (예: [BatchSize, 1024])
         let x = x.flatten(1, 3);
-        
-        // 과적합 방지
         let x = self.dropout.forward(x);
         
-        // -> [BatchSize, 128]
         let x = self.linear1.forward(x);
         let x = self.activation.forward(x);
         
-        // -> [BatchSize, 10] (최종 출력 Logits)
         let logits = self.linear2.forward(x);
-        
         logits
+    }
+
+    /// ## 분류 전용 순방향 및 손실 계산 함수
+    pub fn forward_classification(
+        &self,
+        images: Tensor<B, 4>,
+        targets: Tensor<B, 1, Int>,
+    ) -> ClassificationOutput<B> {
+        let output = self.forward(images);
+        let loss = CrossEntropyLossConfig::new()
+            .init(&output.device())
+            .forward(output.clone(), targets.clone());
+
+        ClassificationOutput::new(loss, output, targets)
+    }
+}
+
+/// ## 학습 단계 (Train Step) 구현
+impl<B: AutodiffBackend> TrainStep<MnistBatch<B>, ClassificationOutput<B>> for CnnModel<B> {
+    fn step(&self, batch: MnistBatch<B>) -> TrainOutput<ClassificationOutput<B>> {
+        let item = self.forward_classification(batch.images, batch.targets);
+        let grads = item.loss.backward();
+        TrainOutput::new(self, grads, item)
+    }
+}
+
+/// ## 검증 단계 (Validation Step) 구현
+impl<B: Backend> ValidStep<MnistBatch<B>, ClassificationOutput<B>> for CnnModel<B> {
+    fn step(&self, batch: MnistBatch<B>) -> ClassificationOutput<B> {
+        self.forward_classification(batch.images, batch.targets)
     }
 }

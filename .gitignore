@@ -1,1 +1,10 @@
 /target
+
+# Ignore all files in tmp/ (checkpoints, logs, configs)
+/tmp/**/*
+
+# But do not ignore the directory structures themselves
+!/tmp/**/
+
+# Allow tracking .gitkeep files to preserve checkpoint folder structure in Git
+!/tmp/**/.gitkeep
